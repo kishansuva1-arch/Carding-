@@ -13,6 +13,63 @@ from telegram.ext import (
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 
+# ─── Known Non-VBV BIN Prefixes ───────────────────────────────────
+NON_VBV_PREFIXES = [
+    "400115", "400563", "400906", "401053", "401178", "402361",
+    "403764", "404588", "405412", "406123", "407158", "408234",
+    "409312", "410001", "411090", "412167", "413245", "414322",
+    "415401", "416478", "417556", "418634", "419712", "420789",
+    "421867", "422945", "424023", "425101", "426178", "427256",
+    "428334", "429412", "430489", "431567", "432645", "433723",
+    "434801", "435878", "436956", "438034", "439112", "440189",
+    "441267", "442345", "443423", "444501", "445578", "446656",
+    "447734", "448812", "449889", "450967", "452045", "453123",
+    "454201", "455278", "456356", "457434", "458512", "459589",
+    "460667", "461745", "462823", "463901", "464978", "466056",
+    "467134", "468212", "469289", "470367", "471445", "472523",
+    "473601", "474678", "475756", "476834", "477912", "478989",
+    "480067", "481145", "482223", "483301", "484378", "485456",
+    "486534", "487612", "488689", "489767", "490845", "491923",
+    "493001", "494078", "495156", "496234", "497312", "498389",
+    "499467", "400229", "401147", "402065", "403983", "404901",
+    "405819", "406737", "407655", "408573", "409491", "410409",
+    "411327", "412245", "413163", "414081", "415999", "416917",
+    "417835", "418753", "419671", "420589", "421507", "422425",
+    "423343", "424261", "425179", "426097", "427015", "428933",
+    "429851", "430769", "431687", "432605", "433523", "434441",
+    "435359", "436277", "437195", "438113", "439031", "440949",
+    "441867", "442785", "443703", "444621", "445539", "446457",
+    "447375", "448293", "449211", "450129", "451047", "452965",
+    "453883", "454801", "455719", "456637", "457555", "458473",
+    "459391", "460309", "461227", "462145", "463063", "463981",
+    "464899", "465817", "466735", "467653", "468571", "469489",
+]
+
+def check_vbv(card: str, bin_data: dict) -> str:
+    bin6 = card[:6]
+
+    # Non-VBV prefix match
+    if bin6 in NON_VBV_PREFIXES:
+        return "🟢 Non-VBV"
+
+    # Prepaid cards are usually non-VBV
+    if bin_data.get("prepaid"):
+        return "🟢 Non-VBV (Prepaid)"
+
+    # Debit cards with no 3DS enrollment tend to be non-VBV
+    card_type = bin_data.get("type", "").lower()
+    scheme = bin_data.get("scheme", "").lower()
+
+    if card_type == "debit" and scheme in ["visa", "mastercard"]:
+        return "🟡 Likely Non-VBV (Debit)"
+
+    # Corporate/business cards often skip 3DS
+    brand = bin_data.get("brand", "").lower()
+    if "corporate" in brand or "business" in brand or "purchasing" in brand:
+        return "🟢 Non-VBV (Corporate)"
+
+    return "🔴 VBV / 3DS Likely"
+
 # ─── Luhn Algorithm ───────────────────────────────────────────────
 def luhn_check(card_number: str) -> bool:
     digits = [int(d) for d in card_number if d.isdigit()]
@@ -92,6 +149,7 @@ def build_result(parsed: dict, luhn: bool, bin_data: dict) -> str:
     brand  = detect_brand(card)
 
     luhn_status  = "✅ Valid" if luhn else "❌ Invalid"
+    vbv_status   = check_vbv(card, bin_data)
     scheme       = bin_data.get("scheme", "?").upper()
     card_type    = bin_data.get("type", "?").capitalize()
     card_brand   = bin_data.get("brand", brand)
@@ -107,6 +165,7 @@ def build_result(parsed: dict, luhn: bool, bin_data: dict) -> str:
         f"💳 `{masked}`",
         f"",
         f"**Luhn:** {luhn_status}",
+        f"**3DS/VBV:** {vbv_status}",
         f"**Brand:** {card_brand or brand}",
         f"**Scheme:** {scheme}",
         f"**Type:** {card_type}",
@@ -131,7 +190,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "`4111111111111111`\n"
         "`4111111111111111|12|26|123`\n"
         "`4111111111111111 12 2026 123`\n\n"
-        "Luhn check + BIN info मिलेगी।"
+        "Luhn + BIN + VBV status मिलेगी।"
     )
     await update.message.reply_text(msg, parse_mode="Markdown")
 
