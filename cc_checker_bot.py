@@ -2,14 +2,14 @@
 import re
 import os
 import random
-import asyncio
 import aiohttp
 from io import BytesIO
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
     MessageHandler,
+    CallbackQueryHandler,
     ContextTypes,
     filters,
 )
@@ -47,6 +47,9 @@ NON_VBV_PREFIXES = [
     "464899", "465817", "466735", "467653", "468571", "469489",
 ]
 
+# ─── State tracking for awaiting input ────────────────────────────
+user_state: dict[int, str] = {}
+
 # ─── Luhn ─────────────────────────────────────────────────────────
 def luhn_check(card_number: str) -> bool:
     digits = [int(d) for d in card_number if d.isdigit()]
@@ -62,45 +65,38 @@ def luhn_check(card_number: str) -> bool:
     return total % 10 == 0
 
 def luhn_complete(partial: str) -> str:
-    """Given digits without check digit, returns full valid card number."""
     digits = [int(d) for d in partial]
-    # append placeholder
     digits.append(0)
     total = 0
     for i, d in enumerate(digits[::-1]):
-        if i % 2 == 0:  # check digit position (index 0 from right) skipped
+        if i == 0:
             continue
         if i % 2 == 1:
             d *= 2
             if d > 9:
                 d -= 9
         total += d
-    check = (10 - (total % 10)) % 10
-    digits[-1] = check
+    digits[-1] = (10 - (total % 10)) % 10
     return "".join(str(d) for d in digits)
 
-# ─── BIN Generator ────────────────────────────────────────────────
+# ─── Generator ────────────────────────────────────────────────────
 def generate_cc(bin_prefix: str, length: int = 16) -> str:
-    """Generate one luhn-valid CC from a BIN prefix."""
     pad_len = length - 1 - len(bin_prefix)
     if pad_len < 0:
         pad_len = 0
-    middle = "".join([str(random.randint(0, 9)) for _ in range(pad_len)])
+    middle  = "".join([str(random.randint(0, 9)) for _ in range(pad_len)])
     partial = bin_prefix + middle
     return luhn_complete(partial)
 
 def random_expiry():
-    month = str(random.randint(1, 12)).zfill(2)
-    year  = str(random.randint(26, 30))
-    return month, year
+    return str(random.randint(1, 12)).zfill(2), str(random.randint(26, 30))
 
-def random_cvv(length: int = 3) -> str:
-    return "".join([str(random.randint(0, 9)) for _ in range(length)])
+def random_cvv(amex: bool = False) -> str:
+    return "".join([str(random.randint(0, 9)) for _ in range(4 if amex else 3)])
 
 def generate_batch(bin_prefix: str, count: int = 1000) -> list[dict]:
-    cards = []
-    seen  = set()
-    attempts = 0
+    is_amex = bin_prefix.startswith("3")
+    cards, seen, attempts = [], set(), 0
     while len(cards) < count and attempts < count * 5:
         attempts += 1
         cc = generate_cc(bin_prefix)
@@ -108,27 +104,23 @@ def generate_batch(bin_prefix: str, count: int = 1000) -> list[dict]:
             continue
         seen.add(cc)
         m, y = random_expiry()
-        cvv  = random_cvv(4 if bin_prefix.startswith("3") else 3)
-        cards.append({"card": cc, "month": m, "year": y, "cvv": cvv})
+        cards.append({"card": cc, "month": m, "year": y, "cvv": random_cvv(is_amex)})
     return cards
 
-# ─── VBV Check ────────────────────────────────────────────────────
+# ─── VBV ──────────────────────────────────────────────────────────
 def check_vbv(card: str, bin_data: dict) -> str:
-    bin6 = card[:6]
-    if bin6 in NON_VBV_PREFIXES:
+    if card[:6] in NON_VBV_PREFIXES:
         return "🟢 Non-VBV"
     if bin_data.get("prepaid"):
         return "🟢 Non-VBV (Prepaid)"
-    card_type = bin_data.get("type", "").lower()
-    scheme    = bin_data.get("scheme", "").lower()
-    if card_type == "debit" and scheme in ["visa", "mastercard"]:
+    if bin_data.get("type", "").lower() == "debit" and bin_data.get("scheme", "").lower() in ["visa", "mastercard"]:
         return "🟡 Likely Non-VBV (Debit)"
     brand = bin_data.get("brand", "").lower()
     if any(x in brand for x in ["corporate", "business", "purchasing"]):
         return "🟢 Non-VBV (Corporate)"
     return "🔴 VBV / 3DS Likely"
 
-# ─── Brand Detection ──────────────────────────────────────────────
+# ─── Brand ────────────────────────────────────────────────────────
 def detect_brand(number: str) -> str:
     n = number.replace(" ", "").replace("-", "")
     patterns = {
@@ -149,36 +141,26 @@ def detect_brand(number: str) -> str:
 
 # ─── BIN Lookup ───────────────────────────────────────────────────
 async def bin_lookup(bin_number: str) -> dict:
-    url     = f"https://lookup.binlist.net/{bin_number[:8]}"
-    headers = {"Accept-Version": "3"}
+    url = f"https://lookup.binlist.net/{bin_number[:8]}"
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                if resp.status == 200:
-                    return await resp.json()
+        async with aiohttp.ClientSession() as s:
+            async with s.get(url, headers={"Accept-Version": "3"}, timeout=aiohttp.ClientTimeout(total=5)) as r:
+                if r.status == 200:
+                    return await r.json()
     except Exception:
         pass
     return {}
 
-# ─── Format / Parse ───────────────────────────────────────────────
-def format_card(raw: str) -> str | None:
-    cleaned = re.sub(r"[\s\-]", "", raw)
-    if not cleaned.isdigit():
-        return None
-    if len(cleaned) < 13 or len(cleaned) > 19:
-        return None
-    return cleaned
-
+# ─── Parse CC ─────────────────────────────────────────────────────
 def parse_cc_input(text: str) -> dict | None:
-    text  = text.strip()
-    parts = re.split(r"[|\s/]+", text)
+    parts = re.split(r"[|\s/]+", text.strip())
     if not parts:
         return None
-    card = format_card(parts[0])
-    if not card:
+    cleaned = re.sub(r"[\s\-]", "", parts[0])
+    if not cleaned.isdigit() or not (13 <= len(cleaned) <= 19):
         return None
     return {
-        "card":  card,
+        "card":  cleaned,
         "month": parts[1] if len(parts) > 1 else "??",
         "year":  parts[2] if len(parts) > 2 else "????",
         "cvv":   parts[3] if len(parts) > 3 else "???",
@@ -188,70 +170,184 @@ def build_result(parsed: dict, luhn: bool, bin_data: dict) -> str:
     card   = parsed["card"]
     masked = card[:6] + "x" * (len(card) - 10) + card[-4:]
     brand  = detect_brand(card)
-
-    luhn_status  = "✅ Valid" if luhn else "❌ Invalid"
-    vbv_status   = check_vbv(card, bin_data)
-    scheme       = bin_data.get("scheme", "?").upper()
-    card_type    = bin_data.get("type", "?").capitalize()
-    card_brand   = bin_data.get("brand", brand)
-    prepaid      = "Yes" if bin_data.get("prepaid") else "No"
-    bank_name    = bin_data.get("bank", {}).get("name", "?")
-    bank_city    = bin_data.get("bank", {}).get("city", "")
-    bank_url     = bin_data.get("bank", {}).get("url", "")
-    country_name = bin_data.get("country", {}).get("name", "?")
-    country_flag = bin_data.get("country", {}).get("emoji", "")
-    country_cur  = bin_data.get("country", {}).get("currency", "?")
-
-    lines = [
+    lines  = [
         f"💳 `{masked}`",
         f"",
-        f"**Luhn:** {luhn_status}",
-        f"**3DS/VBV:** {vbv_status}",
-        f"**Brand:** {card_brand or brand}",
-        f"**Scheme:** {scheme}",
-        f"**Type:** {card_type}",
-        f"**Prepaid:** {prepaid}",
+        f"**Luhn:** {'✅ Valid' if luhn else '❌ Invalid'}",
+        f"**3DS/VBV:** {check_vbv(card, bin_data)}",
+        f"**Brand:** {bin_data.get('brand', brand)}",
+        f"**Scheme:** {bin_data.get('scheme', '?').upper()}",
+        f"**Type:** {bin_data.get('type', '?').capitalize()}",
+        f"**Prepaid:** {'Yes' if bin_data.get('prepaid') else 'No'}",
         f"",
         f"**Expiry:** {parsed['month']}/{parsed['year']}",
         f"**CVV:** {parsed['cvv']}",
         f"",
-        f"**Bank:** {bank_name}" + (f" — {bank_city}" if bank_city else ""),
-        f"**Country:** {country_flag} {country_name} ({country_cur})",
+        f"**Bank:** {bin_data.get('bank', {}).get('name', '?')}" +
+            (f" — {bin_data.get('bank', {}).get('city', '')}" if bin_data.get('bank', {}).get('city') else ""),
+        f"**Country:** {bin_data.get('country', {}).get('emoji', '')} "
+            f"{bin_data.get('country', {}).get('name', '?')} "
+            f"({bin_data.get('country', {}).get('currency', '?')})",
     ]
-    if bank_url:
-        lines.append(f"**URL:** {bank_url}")
+    if bin_data.get("bank", {}).get("url"):
+        lines.append(f"**URL:** {bin_data['bank']['url']}")
     return "\n".join(lines)
 
-# ─── /gen Handler ─────────────────────────────────────────────────
-async def gen(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    args = ctx.args
-    if not args:
+# ─── Menu Keyboard ────────────────────────────────────────────────
+def main_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔍 Check CC",      callback_data="menu_chk"),
+            InlineKeyboardButton("⚙️ Generate BIN",  callback_data="menu_gen"),
+        ],
+        [
+            InlineKeyboardButton("🤖 Auto Mode",     callback_data="menu_auto"),
+            InlineKeyboardButton("ℹ️ Help",           callback_data="menu_help"),
+        ],
+    ])
+
+def back_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔙 Back", callback_data="menu_main")]
+    ])
+
+# ─── /start ───────────────────────────────────────────────────────
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    user_state.pop(uid, None)
+    msg = (
+        "👾 *CC Checker + Generator Bot*\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "Neeche se option choose karo 👇"
+    )
+    if update.message:
+        await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_menu_keyboard())
+    else:
+        await update.callback_query.edit_message_text(msg, parse_mode="Markdown", reply_markup=main_menu_keyboard())
+
+# ─── Callback Handler ─────────────────────────────────────────────
+async def button_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q   = update.callback_query
+    uid = q.from_user.id
+    await q.answer()
+    data = q.data
+
+    if data == "menu_main":
+        user_state.pop(uid, None)
+        await q.edit_message_text(
+            "👾 *CC Checker + Generator Bot*\n━━━━━━━━━━━━━━━━━━━━━\nNeeche se option choose karo 👇",
+            parse_mode="Markdown",
+            reply_markup=main_menu_keyboard(),
+        )
+
+    elif data == "menu_chk":
+        user_state[uid] = "awaiting_chk"
+        await q.edit_message_text(
+            "🔍 *Check CC*\n\n"
+            "Card bhejo is format mein:\n"
+            "`4111111111111111|12|26|123`\n"
+            "Ya sirf number bhi chalega.",
+            parse_mode="Markdown",
+            reply_markup=back_keyboard(),
+        )
+
+    elif data == "menu_gen":
+        user_state[uid] = "awaiting_gen"
+        await q.edit_message_text(
+            "⚙️ *Generate from BIN*\n\n"
+            "BIN bhejo (minimum 6 digits):\n"
+            "Example: `414720`\n\n"
+            "1000 luhn-valid CCs generate hongi\naur .txt file milegi.",
+            parse_mode="Markdown",
+            reply_markup=back_keyboard(),
+        )
+
+    elif data == "menu_auto":
+        user_state[uid] = "awaiting_auto"
+        await q.edit_message_text(
+            "🤖 *Auto Mode*\n\n"
+            "BIN bhejo — bot khud:\n"
+            "✅ 1000 CCs generate karega\n"
+            "✅ Har CC luhn check karega\n"
+            "✅ BIN info fetch karega\n"
+            "✅ File mein save karke bhejega\n\n"
+            "Example: `414720`",
+            parse_mode="Markdown",
+            reply_markup=back_keyboard(),
+        )
+
+    elif data == "menu_help":
+        await q.edit_message_text(
+            "ℹ️ *Help*\n\n"
+            "━━━━━━━━━━━━━━━━━━━━━\n"
+            "🔍 *Check CC* — single card ka luhn + BIN + VBV check\n\n"
+            "⚙️ *Generate BIN* — ek BIN se 1000 CCs banao\n\n"
+            "🤖 *Auto Mode* — BIN do, baaki sab bot kare\n"
+            "━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "*Commands:*\n"
+            "`/chk <cc>` — card check\n"
+            "`/gen <bin>` — generate\n"
+            "`/auto <bin>` — auto mode\n"
+            "`/start` — menu",
+            parse_mode="Markdown",
+            reply_markup=back_keyboard(),
+        )
+
+# ─── Message Router ───────────────────────────────────────────────
+async def message_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid  = update.effective_user.id
+    text = update.message.text.strip()
+    state = user_state.get(uid)
+
+    if state == "awaiting_chk":
+        user_state.pop(uid, None)
+        await handle_check_text(update, text)
+
+    elif state in ("awaiting_gen", "awaiting_auto"):
+        user_state.pop(uid, None)
+        await handle_gen_text(update, text)
+
+    else:
+        # fallback — try to check as CC
+        parsed = parse_cc_input(text)
+        if parsed:
+            await handle_check_text(update, text)
+        else:
+            await update.message.reply_text(
+                "❓ Menu ke liye /start bhejo.",
+                reply_markup=main_menu_keyboard(),
+            )
+
+# ─── Core: Check ──────────────────────────────────────────────────
+async def handle_check_text(update: Update, text: str):
+    parsed = parse_cc_input(text)
+    if not parsed:
         await update.message.reply_text(
-            "❓ Usage: `/gen <BIN>`\nExample: `/gen 414720`",
+            "❌ Format galat hai.\n`4111111111111111|12|26|123`",
             parse_mode="Markdown",
         )
         return
+    msg      = await update.message.reply_text("🔍 Checking...", parse_mode="Markdown")
+    luhn     = luhn_check(parsed["card"])
+    bin_data = await bin_lookup(parsed["card"])
+    result   = build_result(parsed, luhn, bin_data)
+    await msg.edit_text(result, parse_mode="Markdown", reply_markup=main_menu_keyboard())
 
-    raw_bin = args[0].strip()
+# ─── Core: Generate ───────────────────────────────────────────────
+async def handle_gen_text(update: Update, raw_bin: str):
     if not raw_bin.isdigit() or len(raw_bin) < 6:
-        await update.message.reply_text("❌ BIN kam se kam 6 digits ka hona chahiye.")
+        await update.message.reply_text("❌ BIN minimum 6 digits ka hona chahiye.")
         return
 
-    count = 1000
-    status_msg = await update.message.reply_text(
-        f"⚙️ BIN `{raw_bin}` ke liye {count} CCs generate ho rahi hain...\n"
-        f"Phir luhn check hoga. Thoda wait karo.",
+    msg = await update.message.reply_text(
+        f"⚙️ `{raw_bin}` se 1000 CCs generate ho rahi hain...",
         parse_mode="Markdown",
     )
 
-    # generate
-    batch = generate_batch(raw_bin, count)
+    batch    = generate_batch(raw_bin, 1000)
+    valid    = [c for c in batch if luhn_check(c["card"])]
+    bin_data = await bin_lookup(raw_bin)
 
-    # luhn filter (should all pass, but double-check)
-    valid = [c for c in batch if luhn_check(c["card"])]
-
-    # BIN lookup once for info
-    bin_data     = await bin_lookup(raw_bin)
     scheme       = bin_data.get("scheme", "?").upper()
     card_type    = bin_data.get("type", "?").capitalize()
     bank_name    = bin_data.get("bank", {}).get("name", "?")
@@ -259,88 +355,81 @@ async def gen(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     country_flag = bin_data.get("country", {}).get("emoji", "")
     vbv_status   = check_vbv(raw_bin + "0" * 10, bin_data)
 
-    # build file content
-    lines = []
-    lines.append(f"# BIN: {raw_bin}")
-    lines.append(f"# Scheme: {scheme} | Type: {card_type}")
-    lines.append(f"# Bank: {bank_name}")
-    lines.append(f"# Country: {country_flag} {country_name}")
-    lines.append(f"# VBV Status: {vbv_status}")
-    lines.append(f"# Total Generated: {len(valid)}")
-    lines.append(f"# Format: CC|MM|YY|CVV")
-    lines.append("")
+    lines = [
+        f"# BIN: {raw_bin}",
+        f"# Scheme: {scheme} | Type: {card_type}",
+        f"# Bank: {bank_name}",
+        f"# Country: {country_flag} {country_name}",
+        f"# VBV: {vbv_status}",
+        f"# Total: {len(valid)}",
+        f"# Format: CC|MM|YY|CVV",
+        "",
+    ]
     for c in valid:
         lines.append(f"{c['card']}|{c['month']}|{c['year']}|{c['cvv']}")
 
-    file_content = "\n".join(lines).encode("utf-8")
-    file_obj     = BytesIO(file_content)
+    file_obj      = BytesIO("\n".join(lines).encode("utf-8"))
     file_obj.name = f"gen_{raw_bin}.txt"
 
     summary = (
         f"✅ *Done!*\n\n"
         f"🔢 BIN: `{raw_bin}`\n"
-        f"💳 Scheme: {scheme} | {card_type}\n"
-        f"🏦 Bank: {bank_name}\n"
-        f"🌍 Country: {country_flag} {country_name}\n"
-        f"🛡 VBV: {vbv_status}\n"
-        f"📦 Generated: `{len(valid)}` valid CCs\n\n"
-        f"File neeche hai 👇"
+        f"💳 {scheme} | {card_type}\n"
+        f"🏦 {bank_name}\n"
+        f"🌍 {country_flag} {country_name}\n"
+        f"🛡 {vbv_status}\n"
+        f"📦 Generated: `{len(valid)}` CCs"
     )
 
-    await status_msg.delete()
-    await update.message.reply_text(summary, parse_mode="Markdown")
+    await msg.delete()
+    await update.message.reply_text(summary, parse_mode="Markdown", reply_markup=main_menu_keyboard())
     await update.message.reply_document(
         document=file_obj,
         filename=f"gen_{raw_bin}.txt",
-        caption=f"📄 {len(valid)} luhn-valid CCs | BIN: {raw_bin}",
+        caption=f"📄 {len(valid)} CCs | BIN: {raw_bin}",
     )
 
-# ─── /chk Handler ─────────────────────────────────────────────────
-async def check(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
-    if text.lower().startswith("/chk"):
-        text = text[4:].strip()
-
-    parsed = parse_cc_input(text)
-    if not parsed:
+# ─── Command Handlers ─────────────────────────────────────────────
+async def cmd_chk(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    text = " ".join(ctx.args).strip() if ctx.args else ""
+    if text:
+        await handle_check_text(update, text)
+    else:
+        user_state[update.effective_user.id] = "awaiting_chk"
         await update.message.reply_text(
-            "❓ Format सही नहीं। Card number भेजो, साथ में `|mm|yy|cvv` optional है।",
-            parse_mode="Markdown",
+            "🔍 Card bhejo:", parse_mode="Markdown", reply_markup=back_keyboard()
         )
-        return
 
-    await update.message.reply_text("🔍 Checking...", parse_mode="Markdown")
+async def cmd_gen(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    raw_bin = ctx.args[0].strip() if ctx.args else ""
+    if raw_bin:
+        await handle_gen_text(update, raw_bin)
+    else:
+        user_state[update.effective_user.id] = "awaiting_gen"
+        await update.message.reply_text(
+            "⚙️ BIN bhejo:", parse_mode="Markdown", reply_markup=back_keyboard()
+        )
 
-    luhn     = luhn_check(parsed["card"])
-    bin_data = await bin_lookup(parsed["card"])
-    result   = build_result(parsed, luhn, bin_data)
-
-    await update.message.reply_text(result, parse_mode="Markdown")
-
-# ─── /start + /help ───────────────────────────────────────────────
-async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    msg = (
-        "👾 *CC Checker + Generator Bot*\n\n"
-        "━━━━━━━━━━━━━━━━━━━━━\n"
-        "🔍 *Check a card:*\n"
-        "`/chk 4111111111111111|12|26|123`\n"
-        "Ya seedha card number bhejo\n\n"
-        "⚙️ *Generate from BIN:*\n"
-        "`/gen 414720`\n"
-        "1000 luhn-valid CCs generate hogi\n"
-        "aur .txt file milegi\n"
-        "━━━━━━━━━━━━━━━━━━━━━"
-    )
-    await update.message.reply_text(msg, parse_mode="Markdown")
+async def cmd_auto(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    raw_bin = ctx.args[0].strip() if ctx.args else ""
+    if raw_bin:
+        await handle_gen_text(update, raw_bin)
+    else:
+        user_state[update.effective_user.id] = "awaiting_auto"
+        await update.message.reply_text(
+            "🤖 BIN bhejo:", parse_mode="Markdown", reply_markup=back_keyboard()
+        )
 
 # ─── Main ─────────────────────────────────────────────────────────
 def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help",  start))
-    app.add_handler(CommandHandler("chk",   check))
-    app.add_handler(CommandHandler("gen",   gen))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, check))
+    app.add_handler(CommandHandler("chk",   cmd_chk))
+    app.add_handler(CommandHandler("gen",   cmd_gen))
+    app.add_handler(CommandHandler("auto",  cmd_auto))
+    app.add_handler(CallbackQueryHandler(button_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message_router))
     print("Bot running...")
     app.run_polling()
 
